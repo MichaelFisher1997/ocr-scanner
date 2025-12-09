@@ -19,7 +19,7 @@
             bun
             imagemagick
             poppler-utils
-            ghostscript
+            ghostscript_x
           ];
         };
       in
@@ -30,7 +30,7 @@
             bun
             imagemagick
             poppler-utils
-            ghostscript
+            ghostscript_x
           ];
 
           shellHook = ''
