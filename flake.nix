@@ -18,7 +18,7 @@
             nodejs_20
             bun
             imagemagick
-            poppler_utils
+            poppler-utils
             ghostscript
           ];
         };
@@ -29,7 +29,7 @@
             nodejs_20
             bun
             imagemagick
-            poppler_utils
+            poppler-utils
             ghostscript
           ];
 
