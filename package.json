@@ -7,12 +7,17 @@
     "start": "bun index.ts"
   },
   "dependencies": {
-    "openai": "^4.28.4",
+    "@types/pg": "^8.15.6",
     "dotenv": "^16.4.5",
-    "pdf-parse": "^1.1.1"
+    "drizzle-kit": "^0.31.8",
+    "drizzle-orm": "^0.45.0",
+    "openai": "^4.28.4",
+    "pdf-parse": "^1.1.1",
+    "pg": "^8.16.3"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
+    "@types/pdf-parse": "^1.1.5",
     "typescript": "^5.0.0"
   }
 }
