@@ -19,7 +19,7 @@
             bun
             imagemagick
             poppler-utils
-            ghostscript_x
+            ghostscript
           ];
         };
       in
@@ -30,12 +30,12 @@
             bun
             imagemagick
             poppler-utils
-            ghostscript_x
+            ghostscript
           ];
 
           shellHook = ''
             echo "🍳 OCR Recipe Scanner Environment Ready"
-            echo "Available tools: bun, node, convert (ImageMagick), pdftoppm (poppler)"
+            echo "Available tools: bun, node, convert (ImageMagick), pdftoppm (poppler), gs (ghostscript)"
             echo ""
             echo "To get started:"
             echo "  bun install    # Install dependencies"
