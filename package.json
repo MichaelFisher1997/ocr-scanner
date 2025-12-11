@@ -3,14 +3,21 @@
   "type": "module",
   "scripts": {
     "dev": "bun --watch index.ts",
-    "build": "bun build index.ts --outdir ./dist",
-    "start": "bun index.ts"
+    "build": "bun build index.ts --outdir ./dist --target=node",
+    "start": "bun index.ts",
+    "search": "bun search.ts",
+    "db:migrate": "drizzle-kit generate",
+    "db:push": "drizzle-kit push",
+    "db:setup": "echo 'Run the migration script manually: psql $DATABASE_URL -f migrations/001_initial_schema.sql'"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.948.0",
     "@types/pg": "^8.15.6",
     "dotenv": "^16.4.5",
     "drizzle-kit": "^0.31.8",
     "drizzle-orm": "^0.45.0",
+    "hono": "^4.10.8",
+    "nanoid": "^5.1.6",
     "openai": "^4.28.4",
     "pdf-parse": "^1.1.1",
     "pg": "^8.16.3"

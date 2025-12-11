@@ -3,6 +3,31 @@ import { config } from "dotenv";
 import fs from "fs/promises";
 import path from "path";
 import pdf from "pdf-parse";
+import { nanoid } from 'nanoid';
+
+// Database imports (optional - will gracefully fail if DATABASE_URL not set)
+let dbAvailable = false;
+let ensurePgVectorExtension: any, saveRecipe: any, getRecipeStats: any;
+let generateEmbedding: any, prepareRecipeForEmbedding: any;
+
+try {
+  if (process.env.DATABASE_URL) {
+    const dbModule = await import('./src/db/index.js');
+    const embeddingModule = await import('./src/db/embeddings.js');
+    
+    ensurePgVectorExtension = dbModule.ensurePgVectorExtension;
+    saveRecipe = dbModule.saveRecipe;
+    getRecipeStats = dbModule.getRecipeStats;
+    generateEmbedding = embeddingModule.generateEmbedding;
+    prepareRecipeForEmbedding = embeddingModule.prepareRecipeForEmbedding;
+    
+    dbAvailable = true;
+    console.log("✅ Database integration loaded");
+  }
+} catch {
+  // Silently fail - no database available
+  dbAvailable = false;
+}
 
 config();
 
@@ -65,20 +90,6 @@ function cleanJsonResponse(content: string): string {
     
     // Remove any remaining non-printable characters before the JSON
     cleaned = cleaned.replace(/^[^\x20-\x7E]*{/, '{');
-    
-    // Handle truncated JSON by trying to complete it
-    // If the JSON seems incomplete (missing closing braces), try to complete it
-    const openBraces = (cleaned.match(/\{/g) || []).length;
-    const closeBraces = (cleaned.match(/\}/g) || []).length;
-    
-    if (openBraces > closeBraces) {
-        // Try to complete the JSON structure
-        const missingBraces = openBraces - closeBraces;
-        cleaned = cleaned + '}'.repeat(missingBraces);
-        
-        // Also handle unterminated strings by closing any open string literals
-        cleaned = cleaned.replace(/([^\\])"$/g, '$1" }');
-    }
     
     return cleaned.trim();
 }
@@ -320,9 +331,9 @@ async function saveRecipeAsJson(extraction: any, pageNum: number): Promise<void>
     const fileName = sanitizeFileName(title);
     const filePath = path.join(outputDir, `${fileName}.json`);
     
+    // Handle different content formats
     let recipeData;
     
-    // Handle different content formats
     if (extraction.recipe) {
         // New format with nested recipe object
         recipeData = {
@@ -379,6 +390,76 @@ async function saveRecipeAsJson(extraction: any, pageNum: number): Promise<void>
     
     await fs.writeFile(filePath, JSON.stringify(recipeData, null, 2));
     console.log(`💾 Saved recipe: ${fileName}.json`);
+    
+    // Save to database if available (don't let this fail the whole process)
+    if (dbAvailable && saveRecipe) {
+        try {
+            await saveRecipeToDatabase(recipeData, fileName);
+        } catch (error) {
+            // Silently continue - JSON files are the priority
+            console.log(`⚠️  Skipped database save for ${recipeData.title}`);
+        }
+    }
+}
+
+async function saveRecipeToDatabase(recipeData: any, fileName: string): Promise<void> {
+    if (!dbAvailable) {
+        return; // Gracefully skip if no database
+    }
+    
+    // Generate unique ID
+    const id = nanoid();
+    
+    try {
+        // Extract recipe content and parse into structured data
+        const recipeContent = recipeData.content.isRecipe ? recipeData.content.recipe || recipeData.content : recipeData.content;
+        
+        // Use structured extraction
+        const structuredData = {
+            title: recipeData.title || recipeContent.title || 'Untitled Recipe',
+            description: recipeContent.description || null,
+            ingredients: recipeContent.ingredients || [],
+            instructions: recipeContent.instructions || [],
+            tags: recipeContent.tags || []
+        };
+        
+        // Try to generate embedding (optional - don't fail if this fails)
+        let embedding = null;
+        try {
+            const recipeText = [
+                structuredData.title,
+                ...structuredData.ingredients.map((ing: any) => `${ing.quantity || ''} ${ing.unit || ''} ${ing.name || ''}`.trim()),
+                ...structuredData.instructions.map((inst: any) => inst.text || ''),
+                ...structuredData.tags
+            ].filter(Boolean).join('\n');
+            
+            embedding = await generateEmbedding(recipeText);
+        } catch {
+            // Embedding failed, that's ok - save without it
+            console.log(`⚠️  No embedding generated for ${structuredData.title}`);
+        }
+        
+        // Prepare database record with structured data (no content field)
+        const dbRecipe = {
+            id,
+            title: structuredData.title,
+            description: structuredData.description,
+            pageNumber: recipeData.pageNumber,
+            embedding, // This can be null
+            ingredients: structuredData.ingredients,
+            instructions: structuredData.instructions,
+            tags: structuredData.tags,
+            sourcePdf: path.basename(process.argv[2] || 'unknown.pdf'),
+            extractedAt: new Date(),
+        };
+        
+        // Save to database
+        await saveRecipe(dbRecipe);
+        console.log(`🗄️  Saved to database: ${id}`);
+    } catch (error) {
+        // Log but don't fail - JSON files are the priority
+        console.log(`⚠️  Failed to save ${recipeData.title} to database`);
+    }
 }
 
 async function processPdf(pdfPath: string, startPage: number = 400, endPage: number = 410): Promise<void> {
@@ -455,7 +536,30 @@ async function main(): Promise<void> {
         process.exit(1);
     }
     
-    await processPdf(pdfPath, startPage, endPage);
+    // Initialize database if available
+    if (dbAvailable && ensurePgVectorExtension) {
+        try {
+            console.log("🔌 Initializing database connection...");
+            await ensurePgVectorExtension();
+            
+            // Show current stats
+            const stats = await getRecipeStats();
+            console.log(`📊 Current database stats:`, stats);
+            
+            await processPdf(pdfPath, startPage, endPage);
+            
+            // Show updated stats
+            const updatedStats = await getRecipeStats();
+            console.log(`📊 Updated database stats:`, updatedStats);
+            
+        } catch {
+            console.log("⚠️  Database not available, using JSON file saving only");
+            await processPdf(pdfPath, startPage, endPage);
+        }
+    } else {
+        // No database available, just process PDF
+        await processPdf(pdfPath, startPage, endPage);
+    }
 }
 
 main().catch(console.error);
