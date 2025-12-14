@@ -39,7 +39,13 @@ import {
     deleteRecipes,
     updateRecipe,
     resetDatabase,
-    RecipeInput
+    savePageScan,
+    getPageScans,
+    getPageScanSummary,
+    getPagesByType,
+    RecipeInput,
+    PageScanInput,
+    PageType
 } from './src/db/index.js';
 import { generateEmbedding, prepareRecipeForEmbedding } from './src/db/embeddings.js';
 
@@ -73,14 +79,23 @@ let dbReady = false;
 // ===== PDF ENDPOINTS =====
 
 // Helper to download PDF from S3
-async function downloadPdfFromS3(s3Key: string): Promise<Buffer | null> {
+async function downloadPdfFromS3(s3Key: string, timeoutMs = 60000): Promise<Buffer | null> {
     if (!s3Client) return null;
 
     try {
+        // Create abort controller for timeout
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+        console.log(`📥 Downloading ${s3Key} from S3 (timeout: ${timeoutMs / 1000}s)...`);
+        const startTime = Date.now();
+
         const response = await s3Client.send(new GetObjectCommand({
             Bucket: S3_BUCKET,
             Key: s3Key,
-        }));
+        }), { abortSignal: controller.signal });
+
+        clearTimeout(timeout);
 
         if (!response.Body) return null;
 
@@ -89,9 +104,18 @@ async function downloadPdfFromS3(s3Key: string): Promise<Buffer | null> {
         for await (const chunk of response.Body as AsyncIterable<Uint8Array>) {
             chunks.push(chunk);
         }
+
+        const duration = ((Date.now() - startTime) / 1000).toFixed(1);
+        const sizeMB = (Buffer.concat(chunks).length / 1024 / 1024).toFixed(1);
+        console.log(`📥 Downloaded ${s3Key} (${sizeMB}MB in ${duration}s)`);
+
         return Buffer.concat(chunks);
-    } catch (error) {
-        console.error(`Failed to download ${s3Key} from S3:`, error);
+    } catch (error: any) {
+        if (error.name === 'AbortError') {
+            console.error(`⏰ TIMEOUT downloading ${s3Key} after ${timeoutMs / 1000}s`);
+        } else {
+            console.error(`Failed to download ${s3Key} from S3:`, error);
+        }
         return null;
     }
 }
@@ -325,18 +349,63 @@ interface ScanJob {
     results: any[];
     error?: string;
     message?: string;
+    s3Key?: string;
+    filename?: string;
+    createdAt: Date;
+    completedAt?: Date;
 }
 
 const scanJobs = new Map<string, ScanJob>();
 
-// Clean up old jobs periodically
+// Clean up old jobs periodically (keep completed jobs for 1 hour)
 setInterval(() => {
+    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+    for (const [key, job] of scanJobs.entries()) {
+        if (job.completedAt && job.completedAt < oneHourAgo) {
+            scanJobs.delete(key);
+        }
+    }
+    // Also limit total jobs to 100
     if (scanJobs.size > 100) {
-        // Simple cleanup: keep only last 20
         const keys = Array.from(scanJobs.keys()).slice(0, scanJobs.size - 20);
         keys.forEach(k => scanJobs.delete(k));
     }
 }, 60000 * 5); // Every 5 mins
+
+// List all scan jobs
+app.get('/api/scan/jobs', async (c) => {
+    const jobs = Array.from(scanJobs.values())
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+        .map(job => ({
+            id: job.id,
+            status: job.status,
+            total: job.total,
+            current: job.current,
+            message: job.message,
+            filename: job.filename,
+            createdAt: job.createdAt,
+            completedAt: job.completedAt,
+            resultCount: job.results.length,
+            error: job.error
+        }));
+    return c.json({ jobs });
+});
+
+// Cancel all jobs
+app.delete('/api/scan/jobs', async (c) => {
+    const activeJobs = Array.from(scanJobs.values()).filter(j => j.status === 'pending' || j.status === 'processing');
+    let cancelledCount = 0;
+
+    for (const job of activeJobs) {
+        job.status = 'failed';
+        job.error = 'Cancelled by user';
+        job.completedAt = new Date();
+        cancelledCount++;
+    }
+
+    console.log(`Cancelled ${cancelledCount} active jobs`);
+    return c.json({ success: true, cancelledCount });
+});
 
 // ===== SCANNING ENDPOINTS =====
 
@@ -353,37 +422,81 @@ async function processPage(
     totalPages: number,
     s3Key: string
 ): Promise<any> {
+    const startTime = Date.now();
+    const logPrefix = `[Page ${pageNum}/${totalPages}]`;
+    const sourcePdf = s3Key.replace('pdfs/', '');
+
+    // Helper to map AI pageType to our PageType
+    const mapPageType = (aiType: string | undefined): PageType => {
+        if (!aiType) return 'other';
+        const normalized = aiType.toLowerCase();
+        if (normalized === 'recipe') return 'recipe';
+        if (normalized === 'cover' || normalized === 'title') return 'cover';
+        if (normalized === 'toc' || normalized === 'table_of_contents' || normalized === 'contents') return 'toc';
+        if (normalized === 'photo' || normalized === 'image') return 'photo';
+        if (normalized === 'intro' || normalized === 'introduction' || normalized === 'preface') return 'intro';
+        if (normalized === 'index') return 'index';
+        if (normalized === 'blank' || normalized === 'empty') return 'blank';
+        return 'other';
+    };
+
     if (pageNum < 1 || pageNum > totalPages) {
+        console.log(`${logPrefix} ❌ Out of range`);
         return { page: pageNum, error: 'Page out of range' };
     }
 
     const pageText = pageTexts[pageNum - 1] || '';
 
     if (!pageText.trim()) {
-        return { page: pageNum, skipped: true, reason: 'Empty page' };
+        console.log(`${logPrefix} ⏭️ Empty page (no text)`);
+        // Save as blank page
+        await savePageScan({
+            id: nanoid(),
+            sourcePdf,
+            pageNumber: pageNum,
+            pageType: 'blank'
+        });
+        return { page: pageNum, skipped: true, reason: 'Empty page', pageType: 'blank' };
     }
+
+    console.log(`${logPrefix} 🔄 Processing (${pageText.length} chars)...`);
 
     try {
         // Analyze with AI
         const extraction = await analyzeTextContent(pageText, pageNum);
+        const aiTime = Date.now() - startTime;
 
         if (extraction.isRecipe && (extraction.content || extraction.recipe)) {
             // Save to database
-            const recipeData = prepareRecipeData(extraction, pageNum, s3Key.replace('pdfs/', ''));
+            const recipeData = prepareRecipeData(extraction, pageNum, sourcePdf);
 
             // Generate embedding
             try {
                 const embedText = prepareRecipeForEmbedding(recipeData);
                 recipeData.embedding = await generateEmbedding(embedText);
             } catch (e) {
-                console.error('Failed to generate embedding for scanned recipe:', e);
+                console.log(`${logPrefix} ⚠️ Embedding failed (recipe still saved)`);
             }
 
             await saveRecipe(recipeData);
 
+            // Save page scan as recipe
+            await savePageScan({
+                id: nanoid(),
+                sourcePdf,
+                pageNumber: pageNum,
+                pageType: 'recipe',
+                recipeId: recipeData.id
+            });
+
+            const totalTime = Date.now() - startTime;
+
+            console.log(`${logPrefix} ✅ Recipe: "${recipeData.title}" → ${recipeData.sourcePdf} (${totalTime}ms)`);
+
             return {
                 page: pageNum,
                 success: true,
+                pageType: 'recipe',
                 recipe: {
                     id: recipeData.id,
                     title: recipeData.title,
@@ -391,16 +504,45 @@ async function processPage(
                 }
             };
         } else {
+            // Save non-recipe page with its type
+            const pageType = mapPageType(extraction.pageType);
+            await savePageScan({
+                id: nanoid(),
+                sourcePdf,
+                pageNumber: pageNum,
+                pageType
+            });
+
+            console.log(`${logPrefix} ⏭️ ${pageType} (${extraction.pageType || 'unknown'}) - ${aiTime}ms`);
             return {
                 page: pageNum,
                 skipped: true,
                 reason: 'Not a recipe',
-                pageType: extraction.pageType
+                pageType
             };
         }
-    } catch (err) {
-        console.error(`Error processing page ${pageNum}:`, err);
-        return { page: pageNum, error: 'Processing failed', details: String(err) };
+    } catch (err: any) {
+        const errorTime = Date.now() - startTime;
+        const errorMsg = err?.message || String(err);
+        const isRateLimit = err?.status === 429 || errorMsg.includes('429') || errorMsg.includes('rate');
+
+        // Save as error
+        await savePageScan({
+            id: nanoid(),
+            sourcePdf,
+            pageNumber: pageNum,
+            pageType: 'error',
+            errorMessage: errorMsg.substring(0, 500)
+        });
+
+        console.error(`${logPrefix} ❌ ${isRateLimit ? 'RATE LIMITED' : 'ERROR'} after ${errorTime}ms: ${errorMsg.substring(0, 100)}`);
+
+        return {
+            page: pageNum,
+            error: isRateLimit ? 'Rate limited' : 'Processing failed',
+            pageType: 'error',
+            details: errorMsg.substring(0, 200)
+        };
     }
 }
 
@@ -418,18 +560,28 @@ app.post('/api/scan', async (c) => {
     }
 
     // Limit concurrency to reasonable bounds
-    const parallelLimit = Math.min(Math.max(1, concurrency), 10);
+    const parallelLimit = Math.min(Math.max(1, concurrency), 100);
 
     const jobId = nanoid();
+    const filename = s3Key.replace('pdfs/', '');
     const job: ScanJob = {
         id: jobId,
         status: 'pending',
         total: pages.length,
         current: 0,
         results: [],
-        message: 'Initializing scan...'
+        message: 'Initializing scan...',
+        s3Key,
+        filename,
+        createdAt: new Date()
     };
     scanJobs.set(jobId, job);
+
+    console.log(`\n📥 NEW SCAN JOB: ${jobId}`);
+    console.log(`   PDF: ${filename}`);
+    console.log(`   S3 Key: ${s3Key}`);
+    console.log(`   Pages: ${pages.length} pages to scan`);
+    console.log(`   Concurrency: ${parallelLimit} workers`);
 
     // Process in background with parallel execution
     (async () => {
@@ -447,44 +599,108 @@ app.post('/api/scan', async (c) => {
 
             const data = await pdf(buffer);
 
-            job.message = 'Processing text...';
-            // Split text into approximate pages
-            const pageTexts = splitTextIntoPages(data.text, data.numpages);
+            job.message = 'Extracting text per page...';
 
-            // Process pages in parallel batches
-            job.message = `Scanning ${pages.length} pages (${parallelLimit} at a time)...`;
+            // Extract text per page using pdf-parse with custom render
+            const pageTexts: string[] = [];
+
+            // Use pdf-parse with custom page render to get text per page
+            await pdf(buffer, {
+                pagerender: (pageData: any) => {
+                    return pageData.getTextContent().then((textContent: any) => {
+                        const text = textContent.items
+                            .map((item: any) => item.str)
+                            .join(' ');
+                        pageTexts.push(text);
+                        return text;
+                    });
+                }
+            });
+
+            // Fallback if custom render didn't work
+            if (pageTexts.length === 0) {
+                console.log('Using fallback text splitting...');
+                const fallbackTexts = splitTextIntoPages(data.text, data.numpages);
+                pageTexts.push(...fallbackTexts);
+            }
+
+            console.log(`Extracted text from ${pageTexts.length} pages (PDF has ${data.numpages} pages)`);
+
+            // Process pages with concurrent worker pool (sliding window, not batches)
+            const scanStartTime = Date.now();
+            console.log(`\n🚀 Starting scan: ${pages.length} pages with ${parallelLimit} concurrent workers`);
+            job.message = `Scanning ${pages.length} pages (${parallelLimit} workers)...`;
 
             const results: any[] = [];
+            const pageQueue = [...pages]; // Queue of pages to process
+            let completed = 0;
+            let successCount = 0;
+            let errorCount = 0;
+            let skippedCount = 0;
 
-            // Process in batches for controlled parallelism
-            for (let i = 0; i < pages.length; i += parallelLimit) {
-                const batch = pages.slice(i, i + parallelLimit);
-                job.message = `Scanning pages ${batch.join(', ')}...`;
+            // Worker function that processes pages from the queue
+            const processNextPage = async (workerId: number): Promise<void> => {
+                while (pageQueue.length > 0) {
+                    const pageNum = pageQueue.shift();
+                    if (pageNum === undefined) break;
 
-                // Process batch in parallel
-                const batchPromises = batch.map(pageNum =>
-                    processPage(pageNum, pageTexts, data.numpages, s3Key)
-                );
+                    try {
+                        const result = await processPage(pageNum, pageTexts, data.numpages, s3Key);
+                        results.push(result);
+                        completed++;
 
-                const batchResults = await Promise.all(batchPromises);
+                        if (result.success) successCount++;
+                        else if (result.error) errorCount++;
+                        else if (result.skipped) skippedCount++;
 
-                // Add results and update progress
-                for (const result of batchResults) {
-                    results.push(result);
-                    job.current = results.length;
-                    job.results = [...results]; // Update results as we go
+                        job.current = completed;
+                        job.results = [...results];
+                        job.message = `Scanned ${completed}/${pages.length} (✅${successCount} ⏭️${skippedCount} ❌${errorCount})`;
+                    } catch (err) {
+                        console.error(`Worker ${workerId} error on page ${pageNum}:`, err);
+                        results.push({ page: pageNum, error: String(err) });
+                        completed++;
+                        errorCount++;
+                        job.current = completed;
+                    }
                 }
+            };
+
+            // Start N concurrent workers
+            const workers: Promise<void>[] = [];
+            const workerCount = Math.min(parallelLimit, pages.length);
+            console.log(`Starting ${workerCount} workers...`);
+
+            for (let i = 0; i < workerCount; i++) {
+                workers.push(processNextPage(i + 1));
             }
+
+            // Wait for all workers to complete
+            await Promise.all(workers);
+
+            const scanDuration = ((Date.now() - scanStartTime) / 1000).toFixed(1);
+
+            // Final summary
+            console.log(`\n${'='.repeat(50)}`);
+            console.log(`📊 SCAN COMPLETE - ${job.filename}`);
+            console.log(`${'='.repeat(50)}`);
+            console.log(`   ⏱️  Duration: ${scanDuration}s`);
+            console.log(`   📄 Pages scanned: ${pages.length}`);
+            console.log(`   ✅ Recipes found: ${successCount}`);
+            console.log(`   ⏭️  Skipped (not recipes): ${skippedCount}`);
+            console.log(`   ❌ Errors: ${errorCount}`);
+            console.log(`${'='.repeat(50)}\n`);
 
             job.results = results;
             job.status = 'completed';
-            job.message = 'Scan completed';
-            console.log(`✅ Scan completed: ${results.filter(r => r.success).length} recipes found from ${pages.length} pages`);
-        } catch (error) {
-            console.error('Scan job failed:', error);
+            job.message = `Done: ${successCount} recipes found`;
+            job.completedAt = new Date();
+        } catch (error: any) {
+            console.error('❌ Scan job failed:', error?.message || error);
             job.status = 'failed';
-            job.error = String(error);
+            job.error = error?.message || String(error);
             job.message = 'Scan failed';
+            job.completedAt = new Date();
         }
     })();
 
@@ -649,6 +865,43 @@ app.get('/api/recipes/by-pdf/:filename', async (c) => {
     return c.json({ recipes });
 });
 
+// Get scanned page numbers for a PDF (for skip-existing feature)
+app.get('/api/recipes/pages/:filename', async (c) => {
+    const filename = c.req.param('filename');
+    const recipes = await getRecipesBySourcePdf(filename);
+    const pageNumbers = recipes
+        .map(r => r.pageNumber)
+        .filter((p): p is number => p !== null && p !== undefined)
+        .sort((a, b) => a - b);
+    return c.json({
+        filename,
+        pageNumbers,
+        count: pageNumbers.length
+    });
+});
+
+// Get all page scans for a PDF (detailed page types)
+app.get('/api/page-scans/:filename', async (c) => {
+    const filename = c.req.param('filename');
+    const scans = await getPageScans(filename);
+    return c.json({ filename, scans });
+});
+
+// Get page scan summary for a PDF (count by type)
+app.get('/api/page-scans/:filename/summary', async (c) => {
+    const filename = c.req.param('filename');
+    const summary = await getPageScanSummary(filename);
+    return c.json({ filename, summary });
+});
+
+// Get pages of a specific type for a PDF (for rescanning errors)
+app.get('/api/page-scans/:filename/by-type/:type', async (c) => {
+    const filename = c.req.param('filename');
+    const pageType = c.req.param('type') as PageType;
+    const pages = await getPagesByType(filename, pageType);
+    return c.json({ filename, pageType, pages, count: pages.length });
+});
+
 // Search recipes by tags
 app.get('/api/recipes/by-tags', async (c) => {
     const tagsParam = c.req.query('tags') || '';
@@ -795,54 +1048,78 @@ interface RecipeExtraction {
     content?: any;
     pageType?: string;
     recipe?: any;
+    error?: string;
 }
 
-async function analyzeTextContent(text: string, pageNum: number): Promise<RecipeExtraction> {
-    try {
-        const response = await openai.chat.completions.create({
-            model: process.env.OPENAI_MODEL!,
-            messages: [
-                {
-                    role: "system",
-                    content: `You are analyzing pages from a recipe book. For each page of text, determine:
-1. Is this a recipe page? (contains ingredients, instructions, cooking times, etc.)
-2. If it's a recipe, extract the complete recipe content and format it nicely
-3. If it's not a recipe, identify what type of page it is
-4. IMPORTANT: Write a short, appetizing 'description' (1-2 sentences) summarizing the dish.
-
-IMPORTANT: Respond ONLY with a single valid JSON object. Start your response immediately with {. For recipes, use this exact structure:
-{"isRecipe": true, "pageType": "recipe", "recipe": {"id": "recipe_slug", "title": "Recipe Name", "description": "Appetizing description...", "ingredients": [{"name": "ingredient", "quantity": 1, "unit": "cup"}], "instructions": [{"step": 1, "text": "instruction"}], "tags": ["tag"], "source": {"extractedAt": "${new Date().toISOString()}"}}}`
-                },
-                {
-                    role: "user",
-                    content: `Analyze page ${pageNum} text and extract recipe content if present:\n\n${text.substring(0, 1500)}`
-                }
-            ],
-            max_tokens: 1000
-        });
-
-        const content = response.choices[0].message.content;
-        if (!content) {
-            return { isRecipe: false, pageType: 'other' };
-        }
-
+async function analyzeTextContent(text: string, pageNum: number, retries = 3): Promise<RecipeExtraction> {
+    for (let attempt = 1; attempt <= retries; attempt++) {
         try {
-            const cleanedContent = cleanJsonResponse(content);
-            return JSON.parse(cleanedContent);
-        } catch {
-            // Fallback
-            const hasRecipeKeywords = text.toLowerCase().includes('ingredients') ||
-                text.toLowerCase().includes('instructions');
-            return {
-                isRecipe: hasRecipeKeywords,
-                pageType: hasRecipeKeywords ? 'recipe' : 'other',
-                content: content
-            };
+            const response = await openai.chat.completions.create({
+                model: process.env.OPENAI_MODEL!,
+                messages: [
+                    {
+                        role: "system",
+                        content: `You are analyzing pages from a recipe book and extracting recipes. Your job is to:
+
+1. DETERMINE if this is a recipe page (has ingredients, instructions, food name, etc.)
+2. If it's a recipe, EXTRACT and IMPROVE the content:
+   - Clean title (no extra numbers or artifacts)
+   - Write a SHORT appetizing description (1-2 sentences)
+   - Parse ingredients with quantity, unit, name (standardize units like "cup", "tbsp", etc.)
+   - REWRITE instructions to be clear and well-formatted:
+     * Remove duplicate numbering (e.g., "1.1." → "1.")
+     * Fix OCR artifacts and weird spacing
+     * Split run-on sentences into clear steps
+     * Make each step actionable and clear
+   - Add relevant tags (cuisine, diet, meal type, main ingredient)
+   - SANITY CHECK: If something looks wrong, fix it (impossible quantities, nonsense text, etc.)
+
+3. If NOT a recipe, identify the page type (toc, intro, photo, etc.)
+
+RESPOND ONLY with valid JSON starting with {. Use this structure for recipes:
+{"isRecipe": true, "pageType": "recipe", "recipe": {"id": "recipe-slug", "title": "Clean Recipe Name", "description": "Appetizing 1-2 sentence description", "ingredients": [{"name": "ingredient", "quantity": 1, "unit": "cup"}], "instructions": [{"step": 1, "text": "Clear instruction without duplicate numbers"}], "tags": ["tag1", "tag2"]}}`
+                    },
+                    {
+                        role: "user",
+                        content: `Extract and improve the recipe from page ${pageNum}:\n\n${text.substring(0, 2500)}`
+                    }
+                ],
+                max_tokens: 1500
+            });
+
+            const content = response.choices[0].message.content;
+            if (!content) {
+                return { isRecipe: false, pageType: 'other' };
+            }
+
+            try {
+                const cleanedContent = cleanJsonResponse(content);
+                return JSON.parse(cleanedContent);
+            } catch {
+                // Fallback: check for recipe keywords
+                const hasRecipeKeywords = text.toLowerCase().includes('ingredients') ||
+                    text.toLowerCase().includes('instructions') ||
+                    text.toLowerCase().includes('directions') ||
+                    (text.toLowerCase().includes('cup') && text.toLowerCase().includes('tablespoon'));
+                return {
+                    isRecipe: hasRecipeKeywords,
+                    pageType: hasRecipeKeywords ? 'recipe' : 'other',
+                    content: content
+                };
+            }
+        } catch (error: any) {
+            // Retry on rate limit (429)
+            if (error.status === 429 && attempt < retries) {
+                const delay = Math.pow(2, attempt) * 1000; // Exponential backoff: 2s, 4s, 8s
+                console.log(`Rate limited on page ${pageNum}, retrying in ${delay}ms (attempt ${attempt}/${retries})`);
+                await new Promise(resolve => setTimeout(resolve, delay));
+                continue;
+            }
+            console.error(`Error analyzing page ${pageNum}:`, error);
+            return { isRecipe: false, pageType: 'error', error: String(error) };
         }
-    } catch (error) {
-        console.error(`Error analyzing page ${pageNum}:`, error);
-        return { isRecipe: false, pageType: 'other' };
     }
+    return { isRecipe: false, pageType: 'error' };
 }
 
 function prepareRecipeData(extraction: RecipeExtraction, pageNum: number, sourcePdf: string): RecipeInput {

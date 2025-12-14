@@ -9,6 +9,9 @@ export default function Sidebar({ currentPage, onNavigate }: SidebarProps) {
     const navItems: { id: Page; label: string; icon: string }[] = [
         { id: 'dashboard', label: 'Dashboard', icon: '📊' },
         { id: 'scan', label: 'Scan PDFs', icon: '📄' },
+        { id: 'batch', label: 'Batch Scan', icon: '🚀' },
+        { id: 'jobs', label: 'Jobs', icon: '⚙️' },
+        { id: 'library', label: 'Library', icon: '📚' },
         { id: 'recipes', label: 'Recipes', icon: '🍕' },
         { id: 'search', label: 'Search', icon: '🔍' },
     ]

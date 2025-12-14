@@ -13,6 +13,11 @@ export default function Dashboard() {
     const [s3PdfCount, setS3PdfCount] = useState<number>(0)
     const [loading, setLoading] = useState(true)
 
+    // Reset modal state
+    const [showResetModal, setShowResetModal] = useState(false)
+    const [resetStatus, setResetStatus] = useState<'idle' | 'resetting' | 'done' | 'error'>('idle')
+    const [resetError, setResetError] = useState<string | null>(null)
+
     useEffect(() => {
         fetchStats()
     }, [])
@@ -30,22 +35,34 @@ export default function Dashboard() {
         }
     }
 
-    const handleNuke = async () => {
-        if (!confirm('WARNING: This will DELETE ALL RECIPES from the database. This action cannot be undone. Are you sure?')) {
-            return
-        }
+    const openResetModal = () => {
+        setResetStatus('idle')
+        setResetError(null)
+        setShowResetModal(true)
+    }
+
+    const closeResetModal = () => {
+        setShowResetModal(false)
+        setResetStatus('idle')
+        setResetError(null)
+    }
+
+    const executeReset = async () => {
+        setResetStatus('resetting')
+        setResetError(null)
 
         try {
             const res = await fetch(`${API_BASE}/api/nuke`, { method: 'DELETE' })
             if (res.ok) {
-                alert('Database reset successfully.')
+                setResetStatus('done')
                 fetchStats()
             } else {
-                alert('Failed to reset database.')
+                setResetStatus('error')
+                setResetError('Failed to reset database')
             }
         } catch (e) {
-            console.error(e)
-            alert('Error resetting database.')
+            setResetStatus('error')
+            setResetError(String(e))
         }
     }
 
@@ -102,11 +119,76 @@ export default function Dashboard() {
                     <button className="btn btn-secondary" onClick={fetchStats}>
                         🔄 Refresh Stats
                     </button>
-                    <button className="btn btn-danger" onClick={handleNuke} style={{ marginLeft: 'auto' }}>
+                    <button className="btn btn-danger" onClick={openResetModal} style={{ marginLeft: 'auto' }}>
                         ☢️ Reset Database
                     </button>
                 </div>
             </div>
+
+            {/* Reset Database Modal */}
+            {showResetModal && (
+                <div className="modal-overlay" onClick={closeResetModal}>
+                    <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '450px' }}>
+                        <div className="modal-header">
+                            <h3 className="modal-title">☢️ Reset Database</h3>
+                            <button className="modal-close" onClick={closeResetModal}>×</button>
+                        </div>
+                        <div className="modal-body">
+                            {resetStatus === 'idle' && (
+                                <div style={{ textAlign: 'center' }}>
+                                    <div style={{ fontSize: '3rem', marginBottom: '1rem' }}>⚠️</div>
+                                    <p style={{ marginBottom: '1rem', fontSize: '1.1rem' }}>
+                                        This will <strong>permanently delete ALL RECIPES</strong> from the database.
+                                    </p>
+                                    <p className="text-muted">This action cannot be undone. PDFs in S3 will not be affected.</p>
+                                </div>
+                            )}
+                            {resetStatus === 'resetting' && (
+                                <div style={{ textAlign: 'center', padding: '2rem' }}>
+                                    <div className="spinner" style={{ marginBottom: '1rem' }}></div>
+                                    <p>Resetting database...</p>
+                                </div>
+                            )}
+                            {resetStatus === 'done' && (
+                                <div style={{ textAlign: 'center' }}>
+                                    <div style={{ fontSize: '3rem', marginBottom: '1rem' }}>✅</div>
+                                    <p style={{ fontSize: '1.2rem', marginBottom: '1rem' }}>Database Reset!</p>
+                                    <p className="text-muted">All recipes have been deleted.</p>
+                                </div>
+                            )}
+                            {resetStatus === 'error' && (
+                                <div style={{ textAlign: 'center' }}>
+                                    <div style={{ fontSize: '3rem', marginBottom: '1rem' }}>❌</div>
+                                    <p style={{ fontSize: '1.2rem', marginBottom: '1rem', color: 'var(--danger)' }}>Error!</p>
+                                    <p className="text-muted">{resetError}</p>
+                                </div>
+                            )}
+                        </div>
+                        <div className="modal-footer">
+                            {resetStatus === 'idle' && (
+                                <>
+                                    <button className="btn btn-secondary" onClick={closeResetModal}>
+                                        Cancel
+                                    </button>
+                                    <button className="btn btn-danger" onClick={executeReset}>
+                                        ☢️ Yes, Delete All Recipes
+                                    </button>
+                                </>
+                            )}
+                            {resetStatus === 'resetting' && (
+                                <button className="btn btn-secondary" disabled>
+                                    Please wait...
+                                </button>
+                            )}
+                            {(resetStatus === 'done' || resetStatus === 'error') && (
+                                <button className="btn btn-primary" onClick={closeResetModal}>
+                                    Close
+                                </button>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     )
 }

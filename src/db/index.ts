@@ -41,8 +41,25 @@ async function createTablesIfNotExists() {
 
     const tableExists = tableCheck.rows[0]?.exists === true;
 
+    // Always ensure page_scans table exists (migration for existing DBs)
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS page_scans (
+        id text PRIMARY KEY,
+        source_pdf text NOT NULL,
+        page_number integer NOT NULL,
+        page_type text NOT NULL,
+        recipe_id text,
+        error_message text,
+        scanned_at timestamp DEFAULT now() NOT NULL,
+        UNIQUE(source_pdf, page_number)
+      );
+    `);
+    await db.execute(`CREATE INDEX IF NOT EXISTS page_scans_pdf_idx ON page_scans (source_pdf);`);
+    await db.execute(`CREATE INDEX IF NOT EXISTS page_scans_type_idx ON page_scans (page_type);`);
+    console.log('✅ Page scans table ready');
+
     if (tableExists) {
-      console.log('✅ Tables already exist');
+      console.log('✅ Recipes table already exists');
       return;
     }
 
@@ -107,6 +124,24 @@ async function createTablesIfNotExists() {
         created_at timestamp DEFAULT now() NOT NULL
       );
     `);
+
+    // Create page_scans table to track ALL page scan results
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS page_scans (
+        id text PRIMARY KEY,
+        source_pdf text NOT NULL,
+        page_number integer NOT NULL,
+        page_type text NOT NULL,
+        recipe_id text,
+        error_message text,
+        scanned_at timestamp DEFAULT now() NOT NULL,
+        UNIQUE(source_pdf, page_number)
+      );
+    `);
+
+    await db.execute(`CREATE INDEX IF NOT EXISTS page_scans_pdf_idx ON page_scans (source_pdf);`);
+    await db.execute(`CREATE INDEX IF NOT EXISTS page_scans_type_idx ON page_scans (page_type);`);
+    console.log('✅ Page scans table created');
 
     console.log('✅ Database setup complete');
   } catch (error) {
@@ -438,10 +473,108 @@ export async function deleteRecipes(ids: string[]): Promise<number> {
   }
 }
 
+// Page scan types
+export type PageType = 'recipe' | 'cover' | 'toc' | 'photo' | 'intro' | 'index' | 'blank' | 'other' | 'error';
+
+export interface PageScanInput {
+  id: string;
+  sourcePdf: string;
+  pageNumber: number;
+  pageType: PageType;
+  recipeId?: string | null;
+  errorMessage?: string | null;
+}
+
+// Save a page scan result (upsert - update if exists)
+export async function savePageScan(scan: PageScanInput): Promise<void> {
+  try {
+    const escapedPdf = scan.sourcePdf.replace(/'/g, "''");
+    const escapedError = scan.errorMessage ? scan.errorMessage.replace(/'/g, "''") : null;
+
+    await db.execute(`
+      INSERT INTO page_scans (id, source_pdf, page_number, page_type, recipe_id, error_message)
+      VALUES (
+        '${scan.id}',
+        '${escapedPdf}',
+        ${scan.pageNumber},
+        '${scan.pageType}',
+        ${scan.recipeId ? `'${scan.recipeId}'` : 'NULL'},
+        ${escapedError ? `'${escapedError}'` : 'NULL'}
+      )
+      ON CONFLICT (source_pdf, page_number) DO UPDATE SET
+        page_type = EXCLUDED.page_type,
+        recipe_id = EXCLUDED.recipe_id,
+        error_message = EXCLUDED.error_message,
+        scanned_at = now()
+    `);
+  } catch (error) {
+    console.error('Failed to save page scan:', error);
+  }
+}
+
+// Get all page scans for a PDF
+export async function getPageScans(sourcePdf: string): Promise<any[]> {
+  try {
+    const escapedPdf = sourcePdf.replace(/'/g, "''");
+    const result = await db.execute(`
+      SELECT 
+        id, source_pdf as "sourcePdf", page_number as "pageNumber", 
+        page_type as "pageType", recipe_id as "recipeId", 
+        error_message as "errorMessage", scanned_at as "scannedAt"
+      FROM page_scans
+      WHERE source_pdf = '${escapedPdf}'
+      ORDER BY page_number ASC
+    `);
+    return result.rows;
+  } catch (error) {
+    console.error('Failed to get page scans:', error);
+    return [];
+  }
+}
+
+// Get page scan summary for a PDF
+export async function getPageScanSummary(sourcePdf: string): Promise<Record<string, number>> {
+  try {
+    const escapedPdf = sourcePdf.replace(/'/g, "''");
+    const result = await db.execute(`
+      SELECT page_type, COUNT(*) as count
+      FROM page_scans
+      WHERE source_pdf = '${escapedPdf}'
+      GROUP BY page_type
+    `);
+    const summary: Record<string, number> = {};
+    for (const row of result.rows) {
+      summary[row.page_type as string] = parseInt(row.count as string);
+    }
+    return summary;
+  } catch (error) {
+    console.error('Failed to get page scan summary:', error);
+    return {};
+  }
+}
+
+// Get pages by type for a PDF (for rescanning failed pages)
+export async function getPagesByType(sourcePdf: string, pageType: PageType): Promise<number[]> {
+  try {
+    const escapedPdf = sourcePdf.replace(/'/g, "''");
+    const result = await db.execute(`
+      SELECT page_number
+      FROM page_scans
+      WHERE source_pdf = '${escapedPdf}' AND page_type = '${pageType}'
+      ORDER BY page_number ASC
+    `);
+    return result.rows.map(row => row.page_number as number);
+  } catch (error) {
+    console.error('Failed to get pages by type:', error);
+    return [];
+  }
+}
+
 // Reset the entire database (Nuke)
 export async function resetDatabase(): Promise<boolean> {
   try {
     await db.execute('TRUNCATE TABLE recipes CASCADE');
+    await db.execute('TRUNCATE TABLE page_scans CASCADE');
     return true;
   } catch (error) {
     console.error('Failed to reset database:', error);
